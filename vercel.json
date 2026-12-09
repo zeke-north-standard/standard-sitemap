@@ -1,4 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "react-router"
+  "framework": "react-router",
+  "crons": [
+    { "path": "/internal/sitemap-refresh", "schedule": "* * * * *" }
+  ]
 }

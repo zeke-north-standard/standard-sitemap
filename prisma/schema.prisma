@@ -42,6 +42,23 @@ model SitemapShop {
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
   chunks            SitemapChunk[]
+  refreshJob        SitemapRefreshJob?
+}
+
+// Coalesced content-change work. Receipt commits this before acknowledging Shopify.
+model SitemapRefreshJob {
+  shop             String      @id
+  requestedVersion Int         @default(1)
+  leaseToken       String?
+  leaseUntil       DateTime?
+  nextAttemptAt    DateTime    @default(now())
+  attempts         Int         @default(0)
+  lastError        String?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+  sitemapShop      SitemapShop @relation(fields: [shop], references: [shop], onDelete: Cascade)
+
+  @@index([nextAttemptAt, leaseUntil])
 }
 
 model SitemapChunk {

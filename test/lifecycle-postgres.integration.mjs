@@ -51,7 +51,7 @@ async function enterFixtureSchema(tx) {
 }
 
 function guardedClient(client, inTransaction = false) {
-  const models = new Set(['marketingSubscription', 'sitemapShop', 'sitemapChunk', 'session', 'appOperationLock']);
+  const models = new Set(['marketingSubscription', 'sitemapShop', 'sitemapChunk', 'sitemapRefreshJob', 'session', 'appOperationLock']);
   return new Proxy(client, { get(target, name) {
     if (name === '$transaction') return (work, options) => {
       if (typeof work !== 'function') throw new Error('Fixture transactions must use callback isolation.');
@@ -93,6 +93,8 @@ function compile(relative, dependencies, env = {}) {
 }
 
 const consent = compile('../app/models/marketing-consent.ts', {});
+const sitemapTypes = compile('../app/models/sitemap.types.ts', {});
+const sitemapConfig = compile('../app/models/sitemap.config.ts', { './sitemap.types': sitemapTypes });
 function modules(database) {
   let marketing;
   const core = compile('../app/services/shop-lifecycle.server.ts', {
@@ -115,6 +117,41 @@ function modules(database) {
     '~/models/marketing-consent': consent, '~/models/resend.server': provider,
   });
   return { core, marketing };
+}
+
+function refreshModule(database) {
+  const app = modules(database);
+  return { ...app, queue: compile('../app/services/sitemap-refresh-queue.server.ts', {
+    '../models/sitemap.config': sitemapConfig,
+    '../models/sitemap.sync.server': { syncSitemapForShop: async () => { throw new Error('Unexpected real sitemap synchronization in isolated fixture.'); } },
+    './shop-lifecycle.server': app.core,
+  }) };
+}
+
+async function seedRefreshShop(shop = A) {
+  await db.session.create({ data: { id: `offline_${shop}`, shop, state: 'fixture', isOnline: false, accessToken: 'synthetic-refresh-token' } });
+  await db.sitemapShop.create({ data: { shop, configJson: '{}' } });
+}
+
+function refreshDependencies(sync, workerName) {
+  let lease = 0;
+  return {
+    getOfflineAdmin: async shop => ({
+      session: { shop, isOnline: false, accessToken: 'synthetic-refresh-token' },
+      admin: { graphql: async () => { throw new Error('Unexpected real Shopify request in isolated refresh fixture.'); } },
+    }),
+    sync, now: Date.now, createLeaseToken: () => `fixture-${workerName}-${++lease}`,
+  };
+}
+
+async function waitForRefreshBarrier(promise) {
+  // A failing worker must not leave its synthetic test waiting indefinitely.
+  let timer;
+  try {
+    await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Isolated refresh worker did not reach its expected barrier.')), 12_000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 const session = (shop = A, token = 'synthetic-revoked-token') => new Session({
@@ -191,7 +228,7 @@ before(async () => {
 
 beforeEach(async () => {
   if (!fixtureUrl) return;
-  for (const model of ['marketingSubscription', 'sitemapShop', 'session', 'appOperationLock']) await db[model].deleteMany();
+  for (const model of ['sitemapRefreshJob', 'marketingSubscription', 'sitemapShop', 'session', 'appOperationLock']) await db[model].deleteMany();
   contacts = new Map(); providerCalls = [];
   deleteImpl = async id => { contacts.delete(id); };
   upsertImpl = async email => {
@@ -325,4 +362,105 @@ integration('a delayed authenticated old-ID contact webhook cannot revoke the re
   assert.equal((await route.action({ request: request('replacement-provider-id') })).status, 200);
   assert.equal((await db.marketingSubscription.findUnique({ where: { shop: A } })).status, 'UNSUBSCRIBED');
   assert.deepEqual(json(await app.marketing.getMarketingSubscription('missing-fixture.myshopify.com')), null);
+});
+
+integration('refresh receipts are durable across PostgreSQL clients and coalesce independently by shop', async () => {
+  const app = refreshModule(db), other = refreshModule(second);
+  await seedRefreshShop(A); await seedRefreshShop(B);
+  const firstAt = new Date('2026-12-08T12:00:00.000Z');
+  const latestAt = new Date('2026-12-08T12:00:01.000Z');
+  assert.equal(await app.queue.enqueueSitemapRefresh(db, A, firstAt), 'queued');
+  const committed = await second.sitemapRefreshJob.findUnique({ where: { shop: A } });
+  assert.equal(committed.requestedVersion, 1);
+  assert.equal(committed.nextAttemptAt.getTime(), firstAt.getTime());
+  assert.equal(await other.queue.enqueueSitemapRefresh(second, A, latestAt), 'queued');
+  assert.equal(await app.queue.enqueueSitemapRefresh(db, B, firstAt), 'queued');
+  const jobs = await db.sitemapRefreshJob.findMany({ orderBy: { shop: 'asc' } });
+  assert.deepEqual(jobs.map(job => [job.shop, job.requestedVersion]), [[A, 2], [B, 1]]);
+  assert.equal(jobs[0].nextAttemptAt.getTime(), latestAt.getTime());
+  assert.equal(jobs[0].leaseToken, null);
+});
+
+integration('simultaneous PostgreSQL refresh receipts cannot lose a requested generation', async () => {
+  const app = refreshModule(db), other = refreshModule(second);
+  await seedRefreshShop();
+  await app.queue.enqueueSitemapRefresh(db, A);
+  assert.deepEqual(await Promise.all([
+    app.queue.enqueueSitemapRefresh(db, A), other.queue.enqueueSitemapRefresh(second, A),
+  ]), ['queued', 'queued']);
+  assert.equal(await db.sitemapRefreshJob.count(), 1);
+  assert.equal((await db.sitemapRefreshJob.findUnique({ where: { shop: A } })).requestedVersion, 3);
+});
+
+integration('refresh ignores missing prerequisites and uninstall cascades a claimed job before publication', async () => {
+  const app = refreshModule(db), other = refreshModule(second), remote = authority();
+  const noSitemap = 'no-sitemap-fixture.myshopify.com';
+  await db.sitemapShop.create({ data: { shop: B, configJson: '{}' } });
+  await db.session.create({ data: { id: `offline_${noSitemap}`, shop: noSitemap, state: 'fixture', isOnline: false, accessToken: 'synthetic-refresh-token' } });
+  assert.equal(await app.queue.enqueueSitemapRefresh(db, B), 'ignored');
+  assert.equal(await app.queue.enqueueSitemapRefresh(db, noSitemap), 'ignored');
+  assert.equal(await db.sitemapRefreshJob.count(), 0);
+  await app.core.createLifecycleSessionStorage(db, remote).storeSession(session(A, 'synthetic-refresh-token'));
+  await db.sitemapShop.create({ data: { shop: A, configJson: '{}' } });
+  await app.queue.enqueueSitemapRefresh(db, A);
+  const entered = deferred(), release = deferred();
+  let publications = 0;
+  const dependencies = refreshDependencies(async ({ withPublication }) => {
+    await withPublication(async tx => {
+      publications++;
+      await tx.sitemapShop.update({ where: { shop: A }, data: { totalLinks: 999 } });
+    });
+  }, 'cleanup');
+  const offline = dependencies.getOfflineAdmin;
+  dependencies.getOfflineAdmin = async shop => { entered.resolve(); await release.promise; return offline(shop); };
+  const running = other.queue.runSitemapRefreshQueue(second, dependencies);
+  try {
+    await waitForRefreshBarrier(entered.promise);
+    remote.revoked.add('synthetic-refresh-token');
+    assert.equal(await app.core.cleanupShopLifecycle(db, A, remote), 'erased');
+    assert.equal(await db.sitemapRefreshJob.count({ where: { shop: A } }), 0);
+  } finally { release.resolve(); }
+  const result = await running;
+  assert.equal(result.processed, 0); assert.equal(result.failed, 0); assert.equal(result.skipped, 1);
+  assert.equal(publications, 0);
+  assert.equal(await db.sitemapShop.count({ where: { shop: A } }), 0);
+  assert.equal(await db.session.count({ where: { shop: A } }), 0);
+  assert.equal(await db.sitemapRefreshJob.count({ where: { shop: A } }), 0);
+});
+
+integration('refresh lease excludes a second worker and a receipt during publication survives serialization retry', async () => {
+  const app = refreshModule(db), other = refreshModule(second);
+  await seedRefreshShop();
+  await app.queue.enqueueSitemapRefresh(db, A);
+  const entered = deferred(), release = deferred();
+  let firstPublication = true, syncCalls = 0;
+  const firstDependencies = refreshDependencies(async ({ withPublication }) => {
+    syncCalls++;
+    await withPublication(async tx => {
+      if (firstPublication) { firstPublication = false; entered.resolve(); await release.promise; }
+      await tx.sitemapShop.update({ where: { shop: A }, data: { totalLinks: 17 } });
+    });
+  }, 'first');
+  const secondDependencies = refreshDependencies(async ({ withPublication }) => {
+    syncCalls++;
+    await withPublication(async tx => { await tx.sitemapShop.update({ where: { shop: A }, data: { totalLinks: 18 } }); });
+  }, 'second');
+  const running = app.queue.runSitemapRefreshQueue(db, firstDependencies);
+  try {
+    await waitForRefreshBarrier(entered.promise);
+    const competing = await other.queue.runSitemapRefreshQueue(second, secondDependencies);
+    assert.equal(competing.processed, 0); assert.equal(competing.failed, 0);
+    assert.equal(syncCalls, 1);
+    assert.equal(await other.queue.enqueueSitemapRefresh(second, A), 'queued');
+  } finally { release.resolve(); }
+  const first = await running;
+  assert.equal(first.processed, 1); assert.equal(first.failed, 0);
+  const pending = await second.sitemapRefreshJob.findUnique({ where: { shop: A } });
+  assert.equal(pending.requestedVersion, 2); assert.equal(pending.leaseToken, null);
+  assert.equal((await db.sitemapShop.findUnique({ where: { shop: A } })).totalLinks, 17);
+  const final = await other.queue.runSitemapRefreshQueue(second, secondDependencies);
+  assert.equal(final.processed, 1); assert.equal(final.failed, 0);
+  assert.equal(syncCalls, 2);
+  assert.equal(await db.sitemapRefreshJob.count({ where: { shop: A } }), 0);
+  assert.equal((await db.sitemapShop.findUnique({ where: { shop: A } })).totalLinks, 18);
 });

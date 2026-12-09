@@ -1,4 +1,5 @@
 import { DEFAULT_SITEMAP_CONFIG } from "./sitemap.config";
+import type { Prisma } from "@prisma/client";
 import { MAX_TOTAL_LINKS, buildChunkedSitemap } from "./sitemap.chunking";
 import {
   graphqlRequest,
@@ -23,6 +24,7 @@ interface SyncInput {
   admin: GraphqlClient;
   shop: string;
   config?: SitemapConfig;
+  withPublication?: (publish: (transaction?: Prisma.TransactionClient) => Promise<void>) => Promise<void>;
 }
 
 interface AppInstallationData {
@@ -35,6 +37,7 @@ export async function syncSitemapForShop({
   admin,
   shop,
   config = DEFAULT_SITEMAP_CONFIG,
+  withPublication = (publish) => publish(),
 }: SyncInput) {
   const [navigation, collections, products, pages, articles, policyResult] =
     await Promise.all([
@@ -64,9 +67,12 @@ export async function syncSitemapForShop({
     ? [policyResult.warning]
     : [];
 
-  await writeAppDataMetafields(admin, chunked.snapshot, chunked.chunks);
-  // A failed Shopify publication must not replace the last successful snapshot.
-  await saveSitemapSnapshot(shop, chunked.snapshot, chunked.chunks);
+  await withPublication(async (transaction) => {
+    await writeAppDataMetafields(admin, chunked.snapshot, chunked.chunks);
+    // A failed Shopify publication must not replace the last successful snapshot.
+    if (transaction) await saveSitemapSnapshot(shop, chunked.snapshot, chunked.chunks, transaction);
+    else await saveSitemapSnapshot(shop, chunked.snapshot, chunked.chunks);
+  });
 
   return chunked.snapshot;
 }

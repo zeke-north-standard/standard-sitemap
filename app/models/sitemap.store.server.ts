@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import prisma from "~/db.server";
+import { withShopOperationLock } from "~/services/shop-lifecycle.server";
 import { DEFAULT_SITEMAP_CONFIG, parseSitemapConfig } from "./sitemap.config";
 import {
   SITEMAP_SECTIONS,
@@ -58,7 +59,7 @@ export async function getSitemapState(shop: string) {
 }
 
 export async function saveSitemapConfig(shop: string, config: SitemapConfig) {
-  return prisma.sitemapShop.upsert({
+  return withShopOperationLock(prisma, shop, (tx) => tx.sitemapShop.upsert({
     where: { shop },
     create: {
       shop,
@@ -67,15 +68,16 @@ export async function saveSitemapConfig(shop: string, config: SitemapConfig) {
     update: {
       configJson: JSON.stringify(config),
     },
-  });
+  }));
 }
 
 export async function saveSitemapSnapshot(
   shop: string,
   snapshot: SitemapSnapshot,
   chunks: Array<{ section: string; chunkIndex: number; links: SitemapLink[] }>,
+  transaction?: Prisma.TransactionClient,
 ) {
-  await prisma.$transaction(async (tx) => {
+  const persist = async (tx: Prisma.TransactionClient) => {
     await tx.sitemapShop.upsert({
       where: { shop },
       create: {
@@ -117,7 +119,9 @@ export async function saveSitemapSnapshot(
         },
       });
     }
-  });
+  };
+  if (transaction) await persist(transaction);
+  else await prisma.$transaction(persist);
 }
 
 export async function markSitemapSyncFailed(shop: string, error: unknown) {

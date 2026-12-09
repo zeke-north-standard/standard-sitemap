@@ -202,6 +202,7 @@ export async function cleanupShopLifecycle(database: PrismaClient, shop: string,
         await recordCleanupStatus(tx, shop, "PROVIDER_ERASURE_PENDING");
         return "retry" as const;
       }
+      await tx.sitemapRefreshJob.deleteMany({ where: { shop } });
       await tx.sitemapShop.deleteMany({ where: { shop } });
       await tx.session.deleteMany({ where: { shop } });
       await recordCleanupStatus(tx, shop, "ERASED");

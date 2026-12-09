@@ -1,20 +1,18 @@
 import type { ActionFunctionArgs } from "react-router";
-import { authenticate } from "~/shopify.server";
-import { getSitemapState, markSitemapSyncFailed } from "~/models/sitemap.store.server";
-import { syncSitemapForShop } from "~/models/sitemap.sync.server";
+import database from "~/db.server";
+import { authenticateSitemapWebhook } from "~/services/sitemap-webhook.server";
+import { enqueueSitemapRefresh } from "~/services/sitemap-refresh-queue.server";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { admin, shop, topic } = await authenticate.webhook(request);
-
-  if (admin) {
-    try {
-      const state = await getSitemapState(shop);
-      await syncSitemapForShop({ admin, shop, config: state.config });
-    } catch (error) {
-      await markSitemapSyncFailed(shop, error);
-    }
+  const { shop } = await authenticateSitemapWebhook(request, [
+    "PRODUCTS_CREATE", "PRODUCTS_UPDATE", "PRODUCTS_DELETE",
+    "COLLECTIONS_CREATE", "COLLECTIONS_UPDATE", "COLLECTIONS_DELETE",
+  ]);
+  try {
+    await enqueueSitemapRefresh(database, shop);
+    return new Response(null, { status: 200 });
+  } catch {
+    // Never acknowledge work that was not committed. Shopify can retry safely.
+    return new Response(null, { status: 503, headers: { "Retry-After": "30" } });
   }
-
-  console.log(`Received ${topic} webhook for ${shop}`);
-  return new Response();
 };
